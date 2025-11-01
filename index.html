@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mindful Tracker</title>
+    <!-- PWA Setup (Theme color and Manifest) -->
+    <meta name="theme-color" content="#6366f1">
+    <!-- The manifest link will be set dynamically via JavaScript -->
+    <link rel="manifest" id="manifest-link" href="#"> 
+    
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Set the Inter font as default and a calming background */
+        html { font-family: 'Inter', sans-serif; }
+        body { background-color: #f7f9fc; } /* Soft off-white/blue */
+
+        .mood-icon {
+            font-size: 2.5rem;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+            line-height: 1; /* Fix vertical alignment for emojis */
+        }
+        .mood-icon:hover {
+            transform: scale(1.1);
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        }
+        .mood-icon.selected {
+            transform: scale(1.2);
+            border: 3px solid #6366f1; /* Indigo ring for selected mood */
+            box-shadow: 0 6px 10px rgba(99, 102, 241, 0.5);
+        }
+        #message-box {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            z-index: 1000;
+            opacity: 0;
+            transition: opacity 0.3s ease-in-out, transform 0.3s ease-in-out;
+            transform: translateX(100%);
+        }
+        #message-box.show {
+            opacity: 1;
+            transform: translateX(0);
+        }
+        /* Custom styles for the breathing circle */
+        #breathing-circle {
+            transition-property: transform; /* Only transition the scale */
+            transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1); /* Tailwind ease-in-out */
+            /* The duration will be set dynamically in JavaScript */
+        }
+        .delete-btn {
+            background: none;
+            border: none;
+            cursor: pointer;
+            padding: 0;
+            color: #ef4444; /* Red-500 */
+            transition: color 0.15s;
+        }
+        .delete-btn:hover {
+            color: #b91c1c; /* Red-700 */
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center p-4">
+
+    <!-- Tailwind Config for Inter Font -->
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                    colors: {
+                        'primary': '#6366f1', /* Indigo */
+                        'secondary': '#a5b4fc', /* Light Indigo */
+                    }
+                }
+            }
+        }
+    </script>
+
+    <!-- Firebase SDK Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, addDoc, onSnapshot, collection, query, setLogLevel, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let userId = null;
+        let isAuthReady = false;
+        
+        // --- Global data storage for filtering and summary ---
+        let allMoodEntries = [];
+        let currentMoodFilter = 'All'; // State for the filter dropdown
+        
+        // Ensure firebaseConfig is available before proceeding
+        if (!firebaseConfig) {
+            console.error("Firebase configuration is missing. Cannot initialize the app.");
+        } else {
+            // Initialize Firebase services
+            setLogLevel('Debug');
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // Authentication Listener
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    // User is signed in (either via custom token or anonymously)
+                    userId = user.uid;
+                    isAuthReady = true;
+                    console.log("Authenticated with UID:", userId);
+                    document.getElementById('user-id-display').textContent = userId;
+                    // Once authenticated, start listening for data
+                    setupRealtimeListener(db, userId, appId);
+                } else {
+                    // No user signed in, attempt sign-in
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (error) {
+                        console.error("Firebase Authentication failed:", error);
+                        // Fallback: Use a random ID if authentication fails completely
+                        userId = crypto.randomUUID();
+                        isAuthReady = true;
+                        document.getElementById('user-id-display').textContent = userId + ' (Unauthenticated)';
+                        console.warn("Using random UUID as fallback user ID.");
+                    }
+                }
+            });
+
+            // Expose DB functions to the global scope for use in the script tag
+            window.db = db;
+            window.getUserId = () => userId;
+            window.getAppId = () => appId;
+            window.isAuthReady = () => isAuthReady;
+            window.deleteEntry = deleteEntry; // Expose the delete function
+        }
+
+        /**
+         * Real-time listener for mood entries.
+         * Fetches data and updates the UI whenever the data changes.
+         */
+        function setupRealtimeListener(db, userId, appId) {
+            if (!userId) return; // Wait until userId is set
+            const path = `/artifacts/${appId}/users/${userId}/mood_entries`;
+            const q = query(collection(db, path));
+            console.log("Setting up listener for path:", path);
+
+            onSnapshot(q, (snapshot) => {
+                const entries = [];
+                snapshot.forEach((document) => {
+                    entries.push({ id: document.id, ...document.data() });
+                });
+
+                // Sort in memory by timestamp descending
+                entries.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+                allMoodEntries = entries; // Store the full list globally
+                
+                calculateAndRenderSummary(allMoodEntries); 
+                window.filterAndRenderHistory(); // Render history based on current filter
+
+            }, (error) => {
+                console.error("Error fetching documents: ", error);
+                showMessage('Error loading history.', 'bg-red-500');
+            });
+        }
+        
+        /**
+         * Deletes a specific mood entry from Firestore.
+         */
+        async function deleteEntry(entryId) {
+             if (!window.isAuthReady()) {
+                showMessage('App is still connecting to the database. Please wait a moment.', 'bg-yellow-500');
+                return;
+            }
+
+            try {
+                const path = `/artifacts/${window.getAppId()}/users/${window.getUserId()}/mood_entries`;
+                const docRef = doc(window.db, path, entryId);
+                
+                await deleteDoc(docRef);
+                showMessage('Entry successfully deleted.', 'bg-red-500');
+                
+            } catch (error) {
+                console.error("Error deleting document: ", error);
+                showMessage('Error deleting entry. Check console.', 'bg-red-500');
+            }
+        }
+        
+        // Expose a function to get all entries for the main script block
+        window.getAllMoodEntries = () => allMoodEntries;
+        window.setCurrentMoodFilter = (filter) => { currentMoodFilter = filter; }; // Expose filter setter
+        window.getCurrentMoodFilter = () => currentMoodFilter; // Expose filter getter
+    </script>
+
+    <!-- Main Application Card -->
+    <div class="w-full max-w-2xl bg-white rounded-2xl shadow-xl p-8 mb-8">
+        <header class="text-center mb-6">
+            <h1 class="text-4xl font-extrabold text-gray-900">Mindful Tracker</h1>
+            <p class="text-lg text-gray-500 mt-1">Quickly check in with your thoughts and feelings.</p>
+        </header>
+
+        <!-- Current User ID Display (MANDATORY for multi-user/firestore apps) -->
+        <p class="text-xs text-gray-400 text-center mb-6 break-words">
+            User ID: <span id="user-id-display" class="font-mono text-gray-600">Authenticating...</span>
+        </p>
+        
+        <!-- Daily Affirmation Section -->
+        <section class="mb-8 p-4 bg-yellow-50 border-l-4 border-yellow-400 rounded-lg shadow-inner">
+            <h2 class="text-sm font-bold text-yellow-600 uppercase mb-2">Today's Lift ☀️</h2>
+            <p id="affirmation-text" class="text-lg italic text-gray-800 text-center">
+                <!-- Affirmation text will be injected here -->
+            </p>
+        </section>
+
+        <!-- Guided Breathing Section -->
+        <section id="breathing-section" class="mb-8 p-6 bg-indigo-50 border-l-4 border-primary rounded-xl shadow-md text-center">
+            <h2 class="text-xl font-semibold text-gray-700 mb-4">Mindful Breathing</h2>
+            <div id="breathing-visual" class="relative w-40 h-40 mx-auto mb-6">
+                <!-- Breathing Circle -->
+                <div id="breathing-circle" class="absolute inset-0 bg-primary rounded-full opacity-75 shadow-xl transform scale-100"></div>
+                <!-- Guide Text -->
+                <div id="breathing-guide-text" class="absolute inset-0 flex items-center justify-center text-lg font-bold text-white z-10">
+                    Ready?
+                </div>
+            </div>
+            <button id="toggle-breathing-button" class="py-2 px-6 bg-primary text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 transition duration-150 ease-in-out">
+                Start Breathing
+            </button>
+        </section>
+
+        <!-- Mood Check-In Section -->
+        <section class="mb-8">
+            <h2 class="text-xl font-semibold text-gray-700 mb-4">How are you feeling right now?</h2>
+            <div id="mood-selector" class="flex justify-around items-center p-4 bg-secondary/20 rounded-xl">
+                <!-- Mood Icons -->
+                <div class="mood-icon rounded-full w-14 h-14 flex items-center justify-center bg-white shadow-sm" data-mood="😊">😊</div>
+                <div class="mood-icon rounded-full w-14 h-14 flex items-center justify-center bg-white shadow-sm" data-mood="😐">😐</div>
+                <div class="mood-icon rounded-full w-14 h-14 flex items-center justify-center bg-white shadow-sm" data-mood="😔">😔</div>
+                <div class="mood-icon rounded-full w-14 h-14 flex items-center justify-center bg-white shadow-sm" data-mood="😠">😠</div>
+                <div class="mood-icon rounded-full w-14 h-14 flex items-center justify-center bg-white shadow-sm" data-mood="😌">😌</div>
+            </div>
+        </section>
+
+        <!-- Journal Entry Section -->
+        <section class="mb-6">
+            <h2 class="text-xl font-semibold text-gray-700 mb-2">A few words about why:</h2>
+            <textarea id="journal-input"
+                class="w-full p-3 border border-gray-300 rounded-lg focus:border-primary focus:ring-2 focus:ring-primary/50 transition resize-none"
+                rows="4"
+                maxlength="200"
+                placeholder="What's on your mind? (200 characters max)"></textarea>
+        </section>
+
+        <!-- Submit Button -->
+        <button id="submit-button"
+            class="w-full py-3 bg-primary text-white font-bold rounded-xl shadow-md hover:bg-indigo-700 transition duration-150 ease-in-out disabled:bg-gray-400">
+            Log Check-In
+        </button>
+    </div>
+
+    <!-- Summary Section -->
+    <div class="w-full max-w-2xl bg-white rounded-2xl shadow-xl p-8 mb-8">
+        <h2 class="text-2xl font-bold text-gray-800 mb-4 text-center">Mood Summary</h2>
+        <div id="summary-container" class="space-y-4">
+            <!-- Mood analytics will be rendered here -->
+            <p class="text-gray-500 text-center text-sm">Loading summary...</p>
+        </div>
+    </div>
+
+    <!-- History Filter Section -->
+    <div class="w-full max-w-2xl bg-white rounded-2xl shadow-xl p-6 mb-4">
+        <h3 class="text-xl font-semibold text-gray-700 mb-3">Filter History</h3>
+        <select id="mood-filter-select" class="w-full p-3 border border-gray-300 rounded-lg focus:border-primary focus:ring-2 focus:ring-primary/50 transition">
+            <option value="All">All Moods</option>
+            <option value="😊">😊 Happy</option>
+            <option value="😐">😐 Neutral</option>
+            <option value="😔">😔 Sad</option>
+            <option value="😠">😠 Angry</option>
+            <option value="😌">😌 Relaxed</option>
+        </select>
+        <p id="filter-display-text" class="text-sm text-gray-500 mt-2 text-center">Showing All Entries</p>
+    </div>
+
+    <!-- History/Previous Entries Section -->
+    <div class="w-full max-w-2xl">
+        <h2 class="text-2xl font-bold text-gray-800 mb-4 text-center">Your Recent Check-Ins</h2>
+        <div id="history-container" class="space-y-4">
+            <!-- History entries will be rendered here -->
+            <div class="text-center text-gray-500 py-8" id="loading-indicator">Loading history...</div>
+        </div>
+    </div>
+
+    <!-- Custom Message Box for Notifications -->
+    <div id="message-box" class="bg-primary text-white p-3 rounded-xl shadow-2xl">
+        Copied!
+    </div>
+
+    <script>
+        const moodSelector = document.getElementById('mood-selector');
+        const journalInput = document.getElementById('journal-input');
+        const submitButton = document.getElementById('submit-button');
+        const messageBox = document.getElementById('message-box');
+        const affirmationText = document.getElementById('affirmation-text');
+        const moodFilterSelect = document.getElementById('mood-filter-select');
+        const filterDisplayText = document.getElementById('filter-display-text');
+        
+        // --- Breathing Elements ---
+        const breathingCircle = document.getElementById('breathing-circle');
+        const breathingGuideText = document.getElementById('breathing-guide-text');
+        const toggleBreathingButton = document.getElementById('toggle-breathing-button');
+
+        let selectedMood = null;
+        let isBreathing = false;
+        let breathingInterval = null;
+
+        const INHALE_TIME = 4000; // 4 seconds
+        const HOLD_TOP_TIME = 2000; // 2 seconds
+        const EXHALE_TIME = 6000; // 6 seconds
+        const HOLD_BOTTOM_TIME = 2000; // 2 seconds
+
+        const affirmations = [
+            "I am capable of achieving my goals today.",
+            "My happiness is a choice, and I choose to be happy.",
+            "I am learning and growing stronger every day.",
+            "I deserve peace and joy in my life.",
+            "I breathe in courage and breathe out fear.",
+            "Today is a fresh start, full of new possibilities.",
+            "I am proud of the person I am becoming.",
+            "I trust my instincts and make good decisions.",
+            "My mind is calm, and my spirit is bright."
+        ];
+
+        /**
+         * PWA Manifest Data (used to create the PWA installation prompt)
+         */
+        const pwaManifest = {
+            name: "Mindful Tracker",
+            short_name: "Mindful",
+            description: "A simple, private mood and breathing tracker.",
+            start_url: "./index.html",
+            display: "standalone",
+            background_color: "#f7f9fc",
+            theme_color: "#6366f1",
+            icons: [
+                {
+                    src: "https://placehold.co/192x192/6366f1/ffffff?text=MT",
+                    sizes: "192x192",
+                    type: "image/png"
+                },
+                {
+                    src: "https://placehold.co/512x512/6366f1/ffffff?text=MT",
+                    sizes: "512x512",
+                    type: "image/png"
+                }
+            ]
+        };
+
+        /**
+         * Displays a random affirmation when the app loads.
+         */
+        function displayAffirmation() {
+            const randomIndex = Math.floor(Math.random() * affirmations.length);
+            affirmationText.textContent = affirmations[randomIndex];
+        }
+
+        /**
+         * Displays a temporary notification message.
+         * @param {string} message - The text to display.
+         * @param {string} bgColorClass - Tailwind background color class.
+         */
+        function showMessage(message, bgColorClass = 'bg-primary') {
+            messageBox.textContent = message;
+            messageBox.className = `p-3 rounded-xl shadow-2xl text-white ${bgColorClass}`;
+            messageBox.classList.add('show');
+            setTimeout(() => {
+                messageBox.classList.remove('show');
+            }, 2500);
+        }
+
+        /**
+         * Handles the selection of a mood icon.
+         * @param {Event} event - The click event.
+         */
+        function selectMood(event) {
+            const target = event.target.closest('.mood-icon');
+            if (!target) return;
+
+            // Deselect all others
+            document.querySelectorAll('.mood-icon').forEach(icon => {
+                icon.classList.remove('selected');
+                icon.style.backgroundColor = 'white';
+            });
+
+            // Select the clicked one
+            target.classList.add('selected');
+            selectedMood = target.getAttribute('data-mood');
+            console.log('Selected Mood:', selectedMood);
+        }
+
+        /**
+         * Saves the mood entry to Firestore.
+         */
+        async function saveEntry() {
+            if (!selectedMood) {
+                showMessage('Please select a mood emoji first!', 'bg-yellow-500');
+                return;
+            }
+            if (!window.isAuthReady()) {
+                showMessage('App is still connecting to the database. Please wait a moment.', 'bg-yellow-500');
+                return;
+            }
+
+            submitButton.disabled = true;
+            submitButton.textContent = 'Saving...';
+            
+            const entryData = {
+                mood: selectedMood,
+                journal: journalInput.value.trim(),
+                timestamp: Date.now()
+            };
+
+            try {
+                const path = `/artifacts/${window.getAppId()}/users/${window.getUserId()}/mood_entries`;
+                await addDoc(collection(window.db, path), entryData);
+
+                showMessage('Check-in logged successfully!', 'bg-green-500');
+                
+                // Reset UI
+                journalInput.value = '';
+                document.querySelectorAll('.mood-icon').forEach(icon => {
+                    icon.classList.remove('selected');
+                });
+                selectedMood = null;
+
+            } catch (error) {
+                console.error("Error writing document: ", error);
+                showMessage('Error logging entry. Check console.', 'bg-red-500');
+            } finally {
+                submitButton.disabled = false;
+                submitButton.textContent = 'Log Check-In';
+            }
+        }
+
+        /**
+         * Calculates the mood breakdown and renders the summary.
+         * @param {Array<Object>} entries - All mood entries.
+         */
+        function calculateAndRenderSummary(entries) {
+            const summaryContainer = document.getElementById('summary-container');
+            summaryContainer.innerHTML = '';
+            
+            if (entries.length === 0) {
+                summaryContainer.innerHTML = '<p class="text-gray-500 text-center text-sm">Log entries to see your summary!</p>';
+                return;
+            }
+
+            const totalEntries = entries.length;
+            const moodCounts = entries.reduce((acc, entry) => {
+                acc[entry.mood] = (acc[entry.mood] || 0) + 1;
+                return acc;
+            }, {});
+
+            // Convert counts to a sorted array of [mood, count, percentage]
+            const summaryData = Object.entries(moodCounts)
+                .map(([mood, count]) => {
+                    const percentage = (count / totalEntries) * 100;
+                    return { mood, count, percentage };
+                })
+                .sort((a, b) => b.percentage - a.percentage); // Sort descending by percentage
+
+            summaryData.forEach(data => {
+                const percentage = Math.round(data.percentage);
+                
+                // Determine color for the progress bar based on mood
+                let colorClass = 'bg-gray-400';
+                if (data.mood === '😊' || data.mood === '😌') colorClass = 'bg-green-500';
+                else if (data.mood === '😐') colorClass = 'bg-yellow-500';
+                else if (data.mood === '😔' || data.mood === '😠') colorClass = 'bg-red-500';
+
+                const item = document.createElement('div');
+                item.className = 'mb-3';
+                item.innerHTML = `
+                    <div class="flex justify-between items-center mb-1">
+                        <span class="text-lg">${data.mood} ${data.mood === '😊' ? 'Happy' : data.mood === '😐' ? 'Neutral' : data.mood === '😔' ? 'Sad' : data.mood === '😠' ? 'Angry' : data.mood === '😌' ? 'Relaxed' : 'Other'}</span>
+                        <span class="font-bold text-gray-700">${percentage}%</span>
+                    </div>
+                    <div class="w-full bg-gray-200 rounded-full h-3">
+                        <div class="${colorClass} h-3 rounded-full transition-all duration-500" style="width: ${percentage}%" role="progressbar" aria-valuenow="${percentage}" aria-valuemin="0" aria-valuemax="100"></div>
+                    </div>
+                `;
+                summaryContainer.appendChild(item);
+            });
+        }
+        
+        /**
+         * Filters the global entry list and calls renderHistory for the filtered list.
+         */
+        function filterAndRenderHistory() {
+            const filter = window.getCurrentMoodFilter();
+            filterDisplayText.textContent = `Showing ${filter === 'All' ? 'All' : filter} Entries`;
+            
+            let filteredEntries = window.getAllMoodEntries();
+            
+            if (filter !== 'All') {
+                filteredEntries = filteredEntries.filter(entry => entry.mood === filter);
+            }
+            
+            renderHistory(filteredEntries);
+        }
+
+        /**
+         * Renders the history of mood entries in the UI.
+         */
+        function renderHistory(entries) {
+            const historyContainer = document.getElementById('history-container');
+            historyContainer.innerHTML = '';
+            
+            if (entries.length === 0) {
+                historyContainer.innerHTML = '<p class="text-gray-500 text-center py-8">No entries yet! Check in to start tracking your mood.</p>';
+                return;
+            }
+
+            entries.forEach(entry => {
+                const date = new Date(entry.timestamp);
+                const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const dateStr = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+                const card = document.createElement('div');
+                card.className = 'bg-white p-4 rounded-lg shadow-md border-l-4 border-primary hover:shadow-lg transition flex justify-between items-start';
+                
+                card.innerHTML = `
+                    <div class="flex-grow">
+                        <div class="flex items-center mb-2">
+                            <span class="text-3xl mr-3">${entry.mood || '❓'}</span>
+                            <span class="text-sm text-gray-500 font-medium">${dateStr} at ${timeStr}</span>
+                        </div>
+                        <p class="text-gray-700 text-sm italic">${entry.journal || 'No notes provided.'}</p>
+                    </div>
+                    <button class="delete-btn" onclick="window.deleteEntry('${entry.id}')" aria-label="Delete entry">
+                        <!-- Trash Can SVG Icon from Lucide -->
+                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-trash-2">
+                            <path d="M3 6h18"/>
+                            <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>
+                            <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+                            <line x1="10" x2="10" y1="11" y2="17"/>
+                            <line x1="14" x2="14" y1="11" y2="17"/>
+                        </svg>
+                    </button>
+                `;
+                historyContainer.appendChild(card);
+            });
+        }
+        
+        /**
+         * Executes one full cycle of the 4-7-8 breathing technique (modified slightly for visual flow).
+         */
+        function breatheCycle() {
+            // 1. Inhale (Scale up)
+            breathingGuideText.textContent = 'Inhale 💨 (4)';
+            breathingCircle.style.transitionDuration = `${INHALE_TIME / 1000}s`;
+            breathingCircle.style.transform = 'scale(1.5)';
+            
+            // 2. Hold (Top)
+            setTimeout(() => {
+                breathingGuideText.textContent = 'Hold... (2)';
+                breathingCircle.style.transitionDuration = `${HOLD_TOP_TIME / 1000}s`;
+                
+                // 3. Exhale (Scale down)
+                setTimeout(() => {
+                    breathingGuideText.textContent = 'Exhale 🌬️ (6)';
+                    breathingCircle.style.transitionDuration = `${EXHALE_TIME / 1000}s`;
+                    breathingCircle.style.transform = 'scale(1)';
+
+                    // 4. Hold (Bottom - pause before restart)
+                    setTimeout(() => {
+                        breathingGuideText.textContent = 'Hold... (2)';
+                        // Cycle restarts via setInterval after this point
+                    }, EXHALE_TIME); 
+
+                }, HOLD_TOP_TIME);
+
+            }, INHALE_TIME);
+        }
+
+        /**
+         * Starts the breathing timer and animation.
+         */
+        function startBreathing() {
+            if (isBreathing) return;
+            isBreathing = true;
+            toggleBreathingButton.textContent = 'Stop Breathing';
+            
+            // Start the first cycle immediately
+            breatheCycle();
+            
+            // Set up interval for subsequent cycles
+            const cycleDuration = INHALE_TIME + HOLD_TOP_TIME + EXHALE_TIME + HOLD_BOTTOM_TIME;
+            breathingInterval = setInterval(breatheCycle, cycleDuration);
+            
+            showMessage('Breathing started! Follow the circle.', 'bg-indigo-500');
+        }
+
+        /**
+         * Stops the breathing timer and resets the visual.
+         */
+        function stopBreathing() {
+            isBreathing = false;
+            clearInterval(breathingInterval);
+            breathingInterval = null;
+            toggleBreathingButton.textContent = 'Start Breathing';
+            breathingGuideText.textContent = 'Ready?';
+            breathingCircle.style.transform = 'scale(1)';
+            breathingCircle.style.transitionDuration = '0.4s'; // Reset default transition time
+            showMessage('Breathing stopped.', 'bg-gray-500');
+        }
+
+        /**
+         * Toggles the breathing exercise on and off.
+         */
+        function toggleBreathing() {
+            if (isBreathing) {
+                stopBreathing();
+            } else {
+                startBreathing();
+            }
+        }
+        
+        /**
+         * Registers the PWA Service Worker and sets the Manifest.
+         */
+        function registerPWA() {
+            // 1. Create a data URI for the manifest file
+            const manifestBlob = new Blob([JSON.stringify(pwaManifest)], { type: 'application/json' });
+            const manifestURL = URL.createObjectURL(manifestBlob);
+            document.getElementById('manifest-link').href = manifestURL;
+            
+            // 2. Register a minimal Service Worker (for caching/offline use)
+            if ('serviceWorker' in navigator) {
+                // We use a blank script block to trick the browser into registering a minimal SW. 
+                // In a real app, this would be a separate file (sw.js).
+                const swCode = `
+                    self.addEventListener('install', (e) => {
+                        console.log('[Service Worker] Install');
+                        e.waitUntil(
+                            caches.open('mindful-tracker-cache').then((cache) => {
+                                // Cache the current page and necessary assets for offline use
+                                return cache.addAll(['./index.html', 'https://cdn.tailwindcss.com']);
+                            })
+                        );
+                    });
+                    self.addEventListener('fetch', (e) => {
+                        e.respondWith(
+                            caches.match(e.request).then((response) => {
+                                return response || fetch(e.request);
+                            })
+                        );
+                    });
+                `;
+                const swBlob = new Blob([swCode], { type: 'application/javascript' });
+                const swURL = URL.createObjectURL(swBlob);
+                
+                navigator.serviceWorker.register(swURL)
+                    .then(reg => console.log('Service Worker registered:', reg.scope))
+                    .catch(err => console.error('Service Worker registration failed:', err));
+            }
+        }
+
+        // --- Initialization ---
+        window.onload = function() {
+            // Remove loading indicator once page loads
+            const loadingIndicator = document.getElementById('loading-indicator');
+            if (loadingIndicator) loadingIndicator.remove();
+
+            // PWA Setup
+            registerPWA();
+
+            // Display a daily affirmation
+            displayAffirmation();
+
+            // Set up event listeners
+            moodSelector.addEventListener('click', selectMood);
+            submitButton.addEventListener('click', saveEntry);
+            toggleBreathingButton.addEventListener('click', toggleBreathing);
+            
+            // Filter event listener
+            moodFilterSelect.addEventListener('change', (e) => {
+                window.setCurrentMoodFilter(e.target.value);
+                window.filterAndRenderHistory();
+            });
+            
+            // Expose filter function globally
+            window.filterAndRenderHistory = filterAndRenderHistory;
+        };
+    </script>
+</body>
+</html>
